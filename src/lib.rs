@@ -9,6 +9,7 @@ pub mod features;
 pub mod index;
 pub mod mccsrv;
 pub mod project;
+pub mod registry;
 pub mod rpc;
 pub mod server;
 pub mod state;

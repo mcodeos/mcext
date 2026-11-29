@@ -32,74 +32,51 @@ pub enum ConnectionState {
     Crashed,
 }
 
-/// One daemon slot: the discovery record plus the spawn context.
-///
-/// Slot law (mcc `world-sandbox-design.md` §4.1, ruling 1): the slot
-/// key is the project root, and the slot's pid file is the *only* discovery
-/// record — port probing cannot tell *which* project's daemon answered, so
-/// it is used only as the default-root well-known fallback.
-struct Slot {
-    pid_path: PathBuf,
-    /// Spawn cwd. `Some` only for a project slot (the directory holding
-    /// `project.toml`) — the daemon derives its own slot from its cwd, so
-    /// the spawned process and the discovery record must agree.
+/// One daemon slot: the spawn context plus where its discovery record lives
+/// (the shared `run/servers` registry, keyed by canonical project root).
+pub(crate) struct Slot {
+    /// Canonical project root; `None` = default-root slot (daemon outside
+    /// any project).
+    project_root: Option<PathBuf>,
+    /// Spawn cwd. `Some` only for a project slot — the daemon derives its
+    /// own slot from its cwd, so the spawned process and the discovery
+    /// record must agree.
     cwd: Option<PathBuf>,
-    /// Well-known address tried when the pid file does not exist at all
-    /// (default-root slot only; a daemon there binds the historical :8080).
+    /// Data root the registry lives under (`MCC_SYSTEM_ROOT` or the default).
+    pub(crate) system_root: Option<PathBuf>,
+    /// Well-known address tried when the registry names no daemon (default
+    /// root only; a daemon there binds the historical :8080).
     fallback: Option<(String, u16)>,
 }
 
 impl Slot {
     /// Derive the slot for a workspace root. `None` (no project manifest in
-    /// reach) lands on the default-root slot: pid file at
-    /// `$MCC_SYSTEM_ROOT/logs/mcc.pid` (or the global `~/.mcode/logs/mcc.pid`)
-    /// plus the historical :8080 well-known address. With no `HOME` either,
-    /// the pid path degrades to a temp dir — discovery then simply misses and
-    /// the fallback address carries the connection, matching mcc's own
-    /// datadir fallback shape.
-    fn for_root(project_root: Option<&Path>) -> Slot {
+    /// reach) lands on the default-root slot: registry records with an empty
+    /// project root, plus the historical :8080 well-known address.
+    fn for_root(project_root: Option<&Path>, system_root: Option<&Path>) -> Slot {
         match project_root {
             Some(root) => Slot {
-                pid_path: root.join(".mcode").join("mcc.pid"),
+                project_root: Some(crate::registry::canonical_root(root)),
                 cwd: Some(root.to_path_buf()),
+                system_root: system_root.map(Path::to_path_buf),
                 fallback: None,
             },
-            None => {
-                let base = std::env::var_os("MCC_SYSTEM_ROOT")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mcode")))
-                    .unwrap_or_else(std::env::temp_dir);
-                Slot {
-                    pid_path: base.join("logs").join("mcc.pid"),
-                    cwd: None,
-                    fallback: Some((MccServer::DEFAULT_HOST.to_string(), MccServer::DEFAULT_PORT)),
-                }
-            }
+            None => Slot {
+                project_root: None,
+                cwd: None,
+                system_root: system_root.map(Path::to_path_buf),
+                fallback: Some((MccServer::DEFAULT_HOST.to_string(), MccServer::DEFAULT_PORT)),
+            },
         }
     }
-}
 
-/// One record line pair from a slot pid file (`pid` + `host:port`, the
-/// format mcc's `write_pid_file` lays down).
-struct PidRecord {
-    pid: u32,
-    host: String,
-    port: u16,
-}
-
-/// Read and parse a slot pid file. `None` when absent or malformed — both
-/// mean "no usable discovery record".
-fn read_pid_record(path: &Path) -> Option<PidRecord> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let pid = lines.next()?.trim().parse().ok()?;
-    let addr = lines.next()?.trim();
-    let (host, port) = addr.split_once(':')?;
-    Some(PidRecord {
-        pid,
-        host: host.to_string(),
-        port: port.parse().ok()?,
-    })
+    /// This slot's live discovery record, if the registry names one.
+    fn record(&self) -> Option<crate::registry::Record> {
+        match self.project_root.as_deref() {
+            Some(root) => crate::registry::discover_project(self.system_root.as_deref(), root),
+            None => crate::registry::discover_default(self.system_root.as_deref()),
+        }
+    }
 }
 
 /// Liveness probe via `kill -0` (same technique as mcc's own stop/status
@@ -115,11 +92,9 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Stop a daemon we discovered through the slot's pid file (§4.4 restart
-/// flow): SIGTERM, wait up to 5 s, escalate to SIGKILL, then drop the stale
-/// pid record. Only ever called for a daemon this slot's own pid file
-/// vouched for.
-fn stop_daemon(rec: &PidRecord, pid_path: &Path) {
+/// Stop a daemon the registry vouched for (drift restart flow): SIGTERM,
+/// wait up to 5 s, escalate to SIGKILL, then drop its record.
+fn stop_daemon(rec: &crate::registry::Record, system_root: Option<&Path>) {
     let kill = |signal: &str| {
         let _ = std::process::Command::new("kill")
             .arg(signal)
@@ -140,7 +115,7 @@ fn stop_daemon(rec: &PidRecord, pid_path: &Path) {
         warn!("daemon pid {} survived SIGTERM, sending SIGKILL", rec.pid);
         kill("-KILL");
     }
-    let _ = std::fs::remove_file(pid_path);
+    crate::registry::remove_record(system_root, rec.pid);
 }
 
 /// The client handshake triple: what this front-end would spawn, parsed from
@@ -429,7 +404,7 @@ impl MccServer {
         }
 
         self.slot_root = project_root.map(Path::to_path_buf);
-        self.start_slot(&Slot::for_root(project_root)).await
+        self.start_slot(&Slot::for_root(project_root, self.system_root.as_deref())).await
     }
 
     /// Pinned-address path (integration tests): legacy semantics — reuse
@@ -483,30 +458,23 @@ impl MccServer {
             );
         }
 
-        // 1. Discovery record → live daemon → handshake.
-        if let Some(rec) = read_pid_record(&slot.pid_path) {
-            if process_alive(rec.pid) {
-                match self.reuse_discovered(rec, slot, triple.as_ref()).await {
-                    Ok(()) => return Ok(()),
-                    Err(ReuseError::Fatal(e)) => return Err(e),
-                    Err(ReuseError::Restarted) => {} // §4.4 restart done, fall through to spawn
-                }
-            } else {
-                info!(
-                    "stale pid record (pid {} gone), removing {}",
-                    rec.pid,
-                    slot.pid_path.display()
-                );
-                let _ = std::fs::remove_file(&slot.pid_path);
+        // 1. Discovery record → live daemon → handshake. The registry prunes
+        //    dead-pid records on read, so a record here vouches for a live
+        //    process; the handshake still has the final say.
+        if let Some(rec) = slot.record() {
+            match self.reuse_discovered(rec, slot, triple.as_ref()).await {
+                Ok(()) => return Ok(()),
+                Err(ReuseError::Fatal(e)) => return Err(e),
+                Err(ReuseError::Restarted) => {} // restart done, fall through to spawn
             }
         }
 
-        // 2. Default-root edge: no live pid record, but the well-known port
-        //    answers — an orphan daemon whose pid record was lost. Judge it
-        //    by handshake but never kill a process our pid file did not
+        // 2. Default-root edge: no registry record, but the well-known port
+        //    answers — an orphan daemon that never wrote a record. Judge it
+        //    by handshake but never kill a process the registry did not
         //    vouch for.
         if let Some((ref host, port)) = slot.fallback {
-            if read_pid_record(&slot.pid_path).is_none()
+            if slot.record().is_none()
                 && std::net::TcpListener::bind((host.as_str(), port)).is_err()
             {
                 warn!(
@@ -524,21 +492,18 @@ impl MccServer {
         self.spawn_loop(Some(slot), triple.as_ref()).await
     }
 
-    /// Handshake a daemon found through the slot pid file. Accept reuses it;
-    /// Refuse runs the §4.4 restart (stop via pid record, then fall through
+    /// Handshake a daemon found through the registry. Accept reuses it;
+    /// Refuse runs the drift restart (stop via the record, then fall through
     /// to spawn); Fatal propagates.
     async fn reuse_discovered(
         &mut self,
-        rec: PidRecord,
+        rec: crate::registry::Record,
         slot: &Slot,
         triple: Option<&ClientTriple>,
     ) -> Result<(), ReuseError> {
         info!(
-            "slot daemon discovered via {}: pid {} at {}:{}",
-            slot.pid_path.display(),
-            rec.pid,
-            rec.host,
-            rec.port
+            "slot daemon discovered via the server registry: pid {} at {}:{}",
+            rec.pid, rec.host, rec.port
         );
         let client = MccRpcClient::new(&rec.host, rec.port)
             .map_err(|e| ReuseError::Fatal(MccServerError::Rpc(e.to_string())))?;
@@ -561,7 +526,7 @@ impl MccServer {
             }
             HandshakeVerdict::Refuse(detail) => {
                 warn!("handshake refused slot daemon, restarting it: {detail}");
-                stop_daemon(&rec, &slot.pid_path);
+                stop_daemon(&rec, slot.system_root.as_deref());
                 Err(ReuseError::Restarted)
             }
             HandshakeVerdict::Fatal(detail) => {
@@ -677,10 +642,11 @@ impl MccServer {
                 }
             };
 
-            // Wait for the daemon to settle: it either writes its pid record
-            // (its bound address — authoritative when the project slot binds
-            // port 0) or dies immediately.
-            info!("Waiting for mcc to write its pid record...");
+            // Wait for the daemon to settle: it either publishes its registry
+            // record (its bound address — authoritative when the project slot
+            // binds port 0) or dies immediately.
+            info!("Waiting for mcc to publish its registry record...");
+            let child_pid = child.id();
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut addr: Option<(String, u16)> = None;
             loop {
@@ -699,9 +665,11 @@ impl MccServer {
                     }
                 }
                 if let Some(s) = slot {
-                    if let Some(rec) = read_pid_record(&s.pid_path) {
-                        info!("pid record appeared: {}:{}", rec.host, rec.port);
-                        addr = Some((rec.host, rec.port));
+                    if let Some(rec) =
+                        crate::registry::wait_for_record_poll(&s, child_pid)
+                    {
+                        info!("registry record appeared: {}:{}", rec.0, rec.1);
+                        addr = Some(rec);
                         break;
                     }
                 } else {
@@ -717,7 +685,7 @@ impl MccServer {
                 self.restart_count += 1;
                 if self.restart_count >= self.max_restarts {
                     return Err(MccServerError::FailedToStart(
-                        "mcc died before writing its pid record".to_string(),
+                        "mcc died before publishing its registry record".to_string(),
                     ));
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1100,23 +1068,23 @@ mod tests {
     #[test]
     fn slot_for_project_root() {
         let root = Path::new("/tmp/proj");
-        let slot = Slot::for_root(Some(root));
-        assert_eq!(slot.pid_path, Path::new("/tmp/proj/.mcode/mcc.pid"));
+        let slot = Slot::for_root(Some(root), None);
+        // macOS /tmp is a symlink; the slot key is the canonical form.
+        assert_eq!(
+            slot.project_root.as_deref(),
+            Some(crate::registry::canonical_root(root).as_path())
+        );
         assert_eq!(slot.cwd.as_deref(), Some(root));
         assert!(slot.fallback.is_none());
     }
 
     #[test]
-    fn slot_for_default_root_uses_home_and_wellknown_port() {
-        // No project root, no MCC_SYSTEM_ROOT: global ~/.mcode/logs/mcc.pid
-        // plus the historical :8080 well-known address.
+    fn slot_for_default_root_uses_wellknown_port() {
+        // No project root, no MCC_SYSTEM_ROOT: default-root slot — registry
+        // records with an empty project root plus the :8080 well-known.
         std::env::remove_var("MCC_SYSTEM_ROOT");
-        let slot = Slot::for_root(None);
-        let home = std::env::var_os("HOME").expect("HOME set in test env");
-        assert_eq!(
-            slot.pid_path,
-            PathBuf::from(home).join(".mcode").join("logs").join("mcc.pid")
-        );
+        let slot = Slot::for_root(None, None);
+        assert!(slot.project_root.is_none());
         assert!(slot.cwd.is_none());
         assert_eq!(
             slot.fallback,
@@ -1195,26 +1163,40 @@ mod tests {
     }
 
     #[test]
-    fn pid_record_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("mcext-pid-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mcc.pid");
-        std::fs::write(&path, "1234\n127.0.0.1:54321\n").unwrap();
-        let rec = read_pid_record(&path).expect("parses");
-        assert_eq!(rec.pid, 1234);
-        assert_eq!(rec.host, "127.0.0.1");
+    fn registry_record_roundtrip_and_discovery() {
+        let dir = std::env::temp_dir().join(format!("mcext-registry-test-{}", std::process::id()));
+        let servers = dir.join("run").join("servers");
+        std::fs::create_dir_all(&servers).unwrap();
+        let record = serde_json::json!({
+            "pid": std::process::id(),
+            "host": "127.0.0.1",
+            "port": 54321,
+            "project_root": crate::registry::canonical_root(Path::new("/tmp/proj")).to_string_lossy(),
+            "started_at": "1000",
+        });
+        std::fs::write(servers.join(format!("{}.json", std::process::id())), record.to_string()).unwrap();
+        // The record stores the canonical root (the daemon writes it that
+        // way); the client queries through an alias spelling and must still
+        // land on the same slot.
+        let rec = crate::registry::discover_project(Some(&dir), Path::new("/tmp/proj"))
+            .expect("alias path discovers the same slot");
         assert_eq!(rec.port, 54321);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn pid_record_rejects_malformed() {
-        let dir = std::env::temp_dir().join(format!("mcext-pid-bad-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mcc.pid");
-        std::fs::write(&path, "not-a-pid\n").unwrap();
-        assert!(read_pid_record(&path).is_none());
-        assert!(read_pid_record(&dir.join("missing.pid")).is_none());
+    fn registry_corpse_record_is_pruned_on_read() {
+        let dir = std::env::temp_dir().join(format!("mcext-registry-dead-{}", std::process::id()));
+        let servers = dir.join("run").join("servers");
+        std::fs::create_dir_all(&servers).unwrap();
+        let corpse = serde_json::json!({
+            "pid": u32::MAX - 1, "host": "127.0.0.1", "port": 1,
+            "project_root": "", "started_at": "0",
+        });
+        let path = servers.join(format!("{}.json", u32::MAX - 1));
+        std::fs::write(&path, corpse.to_string()).unwrap();
+        assert!(crate::registry::list_records(Some(&dir)).is_empty());
+        assert!(!path.exists(), "corpse must be pruned on sight");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

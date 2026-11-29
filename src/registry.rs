@@ -1,0 +1,146 @@
+//! Live server-instance discovery for the editor side: a read-only mirror of
+//! mcc's `<data_root>/run/servers/<pid>.json` registry. The daemon owns the
+//! records; this module only reads them, prunes corpses it sees, and derives
+//! a slot's daemon from the canonical project root. The record is a discovery
+//! index — correctness rests on the handshake the caller runs after
+//! connecting, never on record freshness.
+
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// One live daemon's discovery record (subset of mcc's `Record`; unknown
+/// fields are ignored so the reader survives additive schema growth).
+#[derive(Deserialize, Debug, Clone)]
+pub struct Record {
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+    /// Canonical project root (empty when the daemon started outside any
+    /// project).
+    #[serde(default)]
+    pub project_root: String,
+    /// Seconds-precision unix stamp written by the daemon on bind.
+    #[serde(default)]
+    pub started_at: String,
+}
+
+/// `<data_root>/run/servers/` — the same home mcc writes.
+pub fn records_dir(system_root: Option<&Path>) -> PathBuf {
+    let base = match system_root {
+        Some(r) => r.to_path_buf(),
+        None => std::env::var_os("MCC_SYSTEM_ROOT")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mcode")))
+            .unwrap_or_else(std::env::temp_dir),
+    };
+    base.join("run").join("servers")
+}
+
+fn record_path(system_root: Option<&Path>, pid: u32) -> PathBuf {
+    records_dir(system_root).join(format!("{pid}.json"))
+}
+
+/// The slot-identity form of a path: fully canonicalized (symlinks and `..`
+/// resolved) so every alias spelling of one directory reads as one slot. A
+/// not-yet-existing leaf canonicalizes through its deepest existing ancestor.
+pub fn canonical_root(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                match cur.file_name() {
+                    Some(n) => tail.push(n.to_owned()),
+                    None => break,
+                }
+                if let Ok(c) = parent.canonicalize() {
+                    let mut out = c;
+                    for seg in tail.iter().rev() {
+                        out.push(seg);
+                    }
+                    return out;
+                }
+                cur = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+/// List the live records, pruning corpses on sight (any reader may remove a
+/// record whose pid is gone — idempotent, matching mcc's own status face).
+pub fn list_records(system_root: Option<&Path>) -> Vec<Record> {
+    let dir = records_dir(system_root);
+    let mut records = Vec::new();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return records;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(record.pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !alive {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        records.push(record);
+    }
+    records.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    records
+}
+
+/// The live record of a project slot: the newest record whose canonical
+/// project root matches. Multiple matches read as one slot's history (a
+/// spawn race), newest wins.
+pub fn discover_project(system_root: Option<&Path>, project_root: &Path) -> Option<Record> {
+    let canonical = canonical_root(project_root);
+    let want = canonical.to_string_lossy().to_string();
+    list_records(system_root)
+        .into_iter()
+        .find(|r| r.project_root == want)
+}
+
+/// The live record of a daemon started outside any project (default-root
+/// slot).
+pub fn discover_default(system_root: Option<&Path>) -> Option<Record> {
+    list_records(system_root)
+        .into_iter()
+        .find(|r| r.project_root.is_empty())
+}
+
+/// One poll for the record of a spawned daemon pid (the daemon binds port 0,
+/// so the record is the only place the real port shows).
+pub fn wait_for_record_poll(slot: &super::mccsrv::Slot, pid: Option<u32>) -> Option<(String, u16)> {
+    let pid = pid?;
+    let path = record_path(slot.system_root.as_deref(), pid);
+    let bytes = fs::read(&path).ok()?;
+    let record: Record = serde_json::from_slice(&bytes).ok()?;
+    Some((record.host, record.port))
+}
+
+/// Remove the record of a pid we stopped (the corpse's headstone, in case
+/// the kill was racy with the daemon's own cleanup).
+pub fn remove_record(system_root: Option<&Path>, pid: u32) {
+    let _ = fs::remove_file(record_path(system_root, pid));
+}
