@@ -129,12 +129,12 @@ async fn mcc_server_starts_and_responds() {
     // Note: do NOT stop the server — other tests in this file reuse it.
 }
 
-/// Project-slot spawn (slot law §4.1): with a workspace root the daemon is
-/// spawned with cwd = the project, binds kernel-assigned port 0, and the
-/// slot's pid file is the only discovery record — the wire port never
-/// collides with the :8080 well-known address.
+/// Project-slot spawn (slot law): with a workspace root the daemon is
+/// spawned with cwd = the project, binds kernel-assigned port 0, and its
+/// registry record under `<data_root>/run/servers/` is the only discovery
+/// face — the wire port never collides with the :8080 well-known address.
 #[tokio::test]
-async fn project_slot_spawn_discovers_through_pid_file() {
+async fn project_slot_spawn_discovers_through_registry_record() {
     let proj = std::env::temp_dir().join(format!("mcext-proj-slot-{}", std::process::id()));
     std::fs::create_dir_all(&proj).expect("temp project dir");
     std::fs::write(proj.join("project.toml"), "").expect("project manifest");
@@ -146,30 +146,21 @@ async fn project_slot_spawn_discovers_through_pid_file() {
         .expect("project-slot daemon should start");
     assert!(server.is_connected());
 
-    // The pid record is the discovery contract: it exists inside the
-    // project and records a kernel-assigned (non-8080) port.
-    let pid_path = proj.join(".mcode").join("mcc.pid");
-    let record = std::fs::read_to_string(&pid_path).expect("slot pid file written");
-    let mut lines = record.lines();
-    let pid: u32 = lines.next().expect("pid line").parse().expect("pid");
-    let addr = lines.next().expect("addr line");
-    let port: u16 = addr
-        .split_once(':')
-        .expect("host:port")
-        .1
-        .parse()
-        .expect("port");
-    assert_ne!(port, 8080, "project slot must not bind the well-known port");
-    assert!(
-        addr.starts_with("127.0.0.1"),
-        "loopback bind expected, got {addr}"
+    // The registry record is the discovery contract: keyed by the canonical
+    // project root, on a kernel-assigned (non-8080) port.
+    let record = mcodels::registry::discover_project(None, &proj)
+        .expect("slot record published in the server registry");
+    assert_ne!(record.port, 8080, "project slot must not bind the well-known port");
+    assert_eq!(
+        mcodels::registry::canonical_root(&proj).to_string_lossy(),
+        record.project_root,
+        "record keyed by the canonical root"
     );
 
     // Cleanup: kill our child and leave no stale records behind.
     let _ = server.stop().await;
-    let _ = std::fs::remove_file(&pid_path);
+    mcodels::registry::remove_record(None, record.pid);
     let _ = std::fs::remove_dir_all(&proj);
-    let _ = pid; // liveness of the spawned daemon is covered by the handshake above
 }
 
 /// Wait until `ps` no longer sees the pid (reaped, not merely killed —
