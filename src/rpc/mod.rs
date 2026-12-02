@@ -145,6 +145,16 @@ impl MccRpcClient {
         serde_json::from_value(result).map_err(|e| RpcError::Parse(e.to_string()))
     }
 
+    /// Ask the external ERC judge over the same world. The answer is the
+    /// judge's own shape (verdicts + account + banner); a judge that is
+    /// not named comes back as an answer with an account row and no
+    /// verdicts — the families did not run, which is neither a failure
+    /// nor a clean board.
+    pub async fn erc_external(&self) -> Result<ErcExternalResponse, RpcError> {
+        let result = self.call("erc", json!({"external": true})).await?;
+        serde_json::from_value(result).map_err(|e| RpcError::Parse(e.to_string()))
+    }
+
     /// Get project-wide symbols (components, interfaces, enums, modules)
     pub async fn project_symbols(&self) -> Result<ProjectSymbolsResponse, RpcError> {
         let result = self.call("project_symbols", json!({})).await?;
@@ -448,6 +458,39 @@ pub struct ErcViolation {
     pub pos: usize,
     #[serde(default)]
     pub uri: String,
+}
+
+/// Response from `erc` with `{external: true}` — the external judge's own
+/// answer, verbatim. The verdict rows address the board by net and node
+/// names (no file, no offset), and the account names the families that
+/// did not run.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ErcExternalResponse {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub design: String,
+    #[serde(default)]
+    pub verdicts: Vec<ErcVerdict>,
+    #[serde(default)]
+    pub account: serde_json::Value,
+    #[serde(default)]
+    pub engine_version: String,
+}
+
+/// One judgement row from the external judge: the central code table's
+/// spelling, a severity, an optional location (net or node name), the
+/// message and a fix hint.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ErcVerdict {
+    pub code: String,
+    pub severity: String,
+    #[serde(default)]
+    pub loc: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub fix_hint: Option<String>,
 }
 
 /// Response from `library.list` RPC

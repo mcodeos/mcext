@@ -450,10 +450,14 @@ impl Backend {
                 }
                 // A build is an explicit workspace-level trigger: refresh the
                 // ERC cache (rpc_lock is already held) and republish every
-                // affected file's merged diagnostics under `mcc-erc`.
+                // affected file's merged diagnostics under `mcc-erc`. The
+                // external judge rides the same trigger when it is named;
+                // absent or refused, nothing of it shows.
                 let erc_count =
                     crate::features::erc::run_and_cache(&self.state, server).await;
-                payload["erc"] = serde_json::json!({ "violations": erc_count });
+                let ext_count =
+                    crate::features::erc::run_external_and_cache(&self.state, server, None).await;
+                payload["erc"] = serde_json::json!({ "violations": erc_count, "external": ext_count });
                 crate::features::erc::republish_affected(&self.state, &self.client).await;
                 Ok(Some(payload))
             }
@@ -1394,7 +1398,12 @@ async fn parse_and_publish(
     // The publish below merges whatever the cache holds.
     if version.is_none() {
         let erc_count = crate::features::erc::run_and_cache(&state, server).await;
-        info!("erc refresh for {}: {erc_count} violations", uri.path());
+        let ext_count =
+            crate::features::erc::run_external_and_cache(&state, server, Some(&uri)).await;
+        info!(
+            "erc refresh for {}: {erc_count} violations, {ext_count} external verdicts",
+            uri.path()
+        );
     }
 
     drop(server_guard);

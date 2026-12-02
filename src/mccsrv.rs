@@ -927,6 +927,21 @@ impl MccServer {
             })
     }
 
+    /// Call `erc` with `{external: true}`: the external ERC judge over the
+    /// same world, answered in the judge's own shape.
+    pub async fn erc_external(&self) -> Result<crate::rpc::ErcExternalResponse, MccServerError> {
+        let client = self.client().ok_or(MccServerError::NotConnected)?;
+        client
+            .erc_external()
+            .await
+            .map_err(|e| {
+                if e.is_connection_loss() {
+                    self.mark_dead();
+                }
+                MccServerError::Rpc(e.to_string())
+            })
+    }
+
     /// Call `build.viz` RPC to render a circuit to a self-contained HTML string.
     pub async fn build_viz(
         &self,

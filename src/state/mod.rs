@@ -246,6 +246,12 @@ impl ProjectContext {
 pub struct ErcState {
     /// Violations from the latest run, keyed by the violating file's URI.
     pub diags: DashMap<Url, Vec<tower_lsp::lsp_types::Diagnostic>>,
+    /// Judgements from the latest external-judge run (source
+    /// "mcc-erc-external"), keyed by the judged file's URI. Kept apart
+    /// from the in-process `diags` so the two faces never overwrite
+    /// each other and a judge that is absent reads as no rows, not as
+    /// an empty board.
+    pub ext_diags: DashMap<Url, Vec<tower_lsp::lsp_types::Diagnostic>>,
     /// Parse diagnostics (source "mcc") each URI last published.
     pub last_parse: DashMap<Url, Vec<tower_lsp::lsp_types::Diagnostic>>,
 }
@@ -261,7 +267,14 @@ impl ErcState {
         self.diags.get(uri).map(|d| d.clone()).unwrap_or_default()
     }
 
-    /// Parse ∪ ERC for one URI — the shape every publish of that URI takes.
+    /// Cached external-judge diagnostics for one URI.
+    pub fn ext_cached_for(&self, uri: &Url) -> Vec<tower_lsp::lsp_types::Diagnostic> {
+        self.ext_diags.get(uri).map(|d| d.clone()).unwrap_or_default()
+    }
+
+    /// Parse ∪ ERC (in-process ∪ external judge) for one URI — the shape
+    /// every publish of that URI takes. The external rows ride along so a
+    /// judgement survives the next parse's publish.
     pub fn merged_for(
         &self,
         uri: &Url,
@@ -269,6 +282,7 @@ impl ErcState {
     ) -> Vec<tower_lsp::lsp_types::Diagnostic> {
         let mut all = fresh_parse;
         all.extend(self.cached_for(uri));
+        all.extend(self.ext_cached_for(uri));
         all
     }
 }
