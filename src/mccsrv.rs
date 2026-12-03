@@ -71,9 +71,17 @@ impl Slot {
     }
 
     /// This slot's live discovery record, if the registry names one.
+    ///
+    /// A project slot asks the workspace-addressed question: a granted
+    /// daemon scoped to this tree first, then a bare resident. Records
+    /// whose grant covers some *other* tree are invisible here — reusing
+    /// one would put this workspace's writes in front of a refusing
+    /// gate, and the blind connect is the shape the model ends.
     fn record(&self) -> Option<crate::registry::Record> {
         match self.project_root.as_deref() {
-            Some(root) => crate::registry::discover_project(self.system_root.as_deref(), root),
+            Some(root) => {
+                crate::registry::discover_for_workspace(self.system_root.as_deref(), root)
+            }
             None => crate::registry::discover_default(self.system_root.as_deref()),
         }
     }

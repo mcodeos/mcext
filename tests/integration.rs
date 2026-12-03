@@ -200,8 +200,6 @@ async fn cold_reconnect_after_daemon_kill9() {
     let proj = std::env::temp_dir().join(format!("mcext-proj-reconnect-{}", std::process::id()));
     std::fs::create_dir_all(&proj).expect("temp project dir");
     std::fs::write(proj.join("project.toml"), "").expect("project manifest");
-    let pid_path = proj.join(".mcode").join("mcc.pid");
-
     let mut server = MccServer::new();
     server
         .start(Some(&proj))
@@ -209,13 +207,11 @@ async fn cold_reconnect_after_daemon_kill9() {
         .expect("project-slot daemon starts");
     assert!(server.is_connected());
 
-    let record = std::fs::read_to_string(&pid_path).expect("pid record exists");
-    let old_pid: u32 = record
-        .lines()
-        .next()
-        .expect("pid line")
-        .parse()
-        .expect("pid");
+    // The registry record is the discovery face (b11388 retired the pid
+    // file): the daemon's pid travels there, keyed by canonical root.
+    let record = mcodels::registry::discover_project(None, &proj)
+        .expect("registry record exists");
+    let old_pid: u32 = record.pid;
 
     // Hard crash: SIGKILL, no cleanup chance.
     std::process::Command::new("kill")
@@ -252,13 +248,9 @@ async fn cold_reconnect_after_daemon_kill9() {
         .expect("reconnect revives the slot");
     assert!(server.is_connected());
     assert!(!server.connection_lost());
-    let new_record = std::fs::read_to_string(&pid_path).expect("fresh pid record");
-    let new_pid: u32 = new_record
-        .lines()
-        .next()
-        .expect("pid line")
-        .parse()
-        .expect("pid");
+    let new_pid: u32 = mcodels::registry::discover_project(None, &proj)
+        .expect("fresh registry record")
+        .pid;
     assert_ne!(
         new_pid, old_pid,
         "a NEW daemon must be running after the crash"
@@ -266,7 +258,6 @@ async fn cold_reconnect_after_daemon_kill9() {
 
     // Cleanup: kill our child and leave no stale records behind.
     let _ = server.stop().await;
-    let _ = std::fs::remove_file(&pid_path);
     let _ = std::fs::remove_dir_all(&proj);
 }
 

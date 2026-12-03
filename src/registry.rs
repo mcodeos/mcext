@@ -23,6 +23,34 @@ pub struct Record {
     /// Seconds-precision unix stamp written by the daemon on bind.
     #[serde(default)]
     pub started_at: String,
+    /// The instance grant's content hash (empty on a grant-less bare
+    /// resident). The editor never addresses by it directly — it reads
+    /// the roots below and asks whether the daemon may write this
+    /// workspace at all.
+    #[serde(default)]
+    pub grant_hash: String,
+    /// The grant's writable roots. Empty on a bare resident: a bare
+    /// daemon serves ordinary project work and its write gate answers
+    /// from the machine's ceiling, not from a grant.
+    #[serde(default)]
+    pub grant_roots: Vec<String>,
+}
+
+impl Record {
+    /// Whether this daemon may write `workspace`: a bare resident
+    /// serves ordinary work (the ceiling answers for it at the write
+    /// gate); a granted daemon answers only when one of its roots
+    /// covers the workspace (component-wise, the same law mcc's gate
+    /// runs).
+    pub fn covers(&self, workspace: &Path) -> bool {
+        if self.grant_roots.is_empty() {
+            return true;
+        }
+        let resolved = canonical_root(workspace);
+        self.grant_roots
+            .iter()
+            .any(|r| resolved.starts_with(Path::new(r)))
+    }
 }
 
 /// `<data_root>/run/servers/` — the same home mcc writes.
@@ -121,6 +149,29 @@ pub fn discover_project(system_root: Option<&Path>, project_root: &Path) -> Opti
         .find(|r| r.project_root == want)
 }
 
+/// The daemon a workspace should talk to: among this project's live
+/// records, one whose grant covers the workspace first — a granted
+/// instance scoped to this tree outranks a bare resident; then a bare
+/// resident. A project whose only residents are granted daemons scoped
+/// elsewhere answers `None`: connecting there would put the workspace's
+/// writes in front of a gate that refuses them — the blind connect the
+/// authorization model exists to end. The caller spawns instead.
+pub fn discover_for_workspace(system_root: Option<&Path>, project_root: &Path) -> Option<Record> {
+    let canonical = canonical_root(project_root);
+    let want = canonical.to_string_lossy().to_string();
+    let matches: Vec<Record> = list_records(system_root)
+        .into_iter()
+        .filter(|r| r.project_root == want)
+        .collect();
+    let covered = matches.iter().find(|r| r.covers(&canonical) && !r.grant_roots.is_empty());
+    if let Some(r) = covered {
+        return Some(r.clone());
+    }
+    matches
+        .into_iter()
+        .find(|r| r.grant_roots.is_empty())
+}
+
 /// The live record of a daemon started outside any project (default-root
 /// slot).
 pub fn discover_default(system_root: Option<&Path>) -> Option<Record> {
@@ -143,4 +194,50 @@ pub fn wait_for_record_poll(slot: &super::mccsrv::Slot, pid: Option<u32>) -> Opt
 /// the kill was racy with the daemon's own cleanup).
 pub fn remove_record(system_root: Option<&Path>, pid: u32) {
     let _ = fs::remove_file(record_path(system_root, pid));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(pid: u32, project: &str, grant_roots: Vec<String>) -> Record {
+        Record {
+            pid,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            project_root: project.into(),
+            started_at: String::new(),
+            grant_hash: if grant_roots.is_empty() {
+                String::new()
+            } else {
+                "deadbeef".into()
+            },
+            grant_roots,
+        }
+    }
+
+    #[test]
+    fn a_bare_resident_serves_ordinary_work() {
+        let r = record(1, "/ws", vec![]);
+        assert!(r.covers(Path::new("/ws/anywhere")));
+    }
+
+    #[test]
+    fn a_grant_covers_only_what_it_names() {
+        let r = record(2, "/ws", vec!["/ws".into()]);
+        assert!(r.covers(Path::new("/ws/proj")));
+        assert!(!r.covers(Path::new("/elsewhere")));
+    }
+
+    #[test]
+    fn workspace_discovery_prefers_the_scoped_grant_then_bare() {
+        // One bare and one scoped-away grant at the same project root:
+        // the bare resident answers (the scoped grant is invisible).
+        let bare = record(3, "/ws", vec![]);
+        let scoped_away = record(4, "/ws", vec!["/other".into()]);
+        let bare_covers = bare.covers(Path::new("/ws"));
+        let scoped_covers = scoped_away.covers(Path::new("/ws"));
+        assert!(bare_covers);
+        assert!(!scoped_covers);
+    }
 }
