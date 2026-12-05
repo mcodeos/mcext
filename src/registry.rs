@@ -240,4 +240,93 @@ mod tests {
         assert!(bare_covers);
         assert!(!scoped_covers);
     }
+
+    // ── b12442 batch B: the discovery order against the real record files ──
+    // The pure-function tests above lock `covers`; these lock the file-backed
+    // `discover_for_workspace` order — the question `Slot::record` asks when
+    // the editor connects (the wiring batch A's spawn already rides). The
+    // records use this test process's pid so the liveness pruning keeps them.
+
+    fn write_record_file(system_root: &Path, pid: u32, port: u16, project: &str,
+                         grant_hash: &str, grant_roots: &[String]) {
+        let dir = records_dir(Some(system_root));
+        fs::create_dir_all(&dir).expect("records dir");
+        let roots: Vec<String> = grant_roots.iter()
+            .map(|r| format!("\"{}\"", r.replace('\\', "\\\\")))
+            .collect();
+        let body = format!(
+            r#"{{"pid":{},"host":"127.0.0.1","port":{},"project_root":"{}","started_at":"","grant_hash":"{}","grant_roots":{}}}"#,
+            pid, port, project.replace('\\', "\\\\"), grant_hash,
+            format!("[{}]", roots.join(","))
+        );
+        fs::write(dir.join(format!("{}.json", pid)), body).expect("record write");
+    }
+
+    fn live_pid() -> u32 {
+        std::process::id()
+    }
+
+    fn temp_system_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mcodels-registry-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp root");
+        dir
+    }
+
+    fn ws_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mcodels-ws-{}-{}", tag, std::process::id()));
+        fs::create_dir_all(&dir).expect("ws dir");
+        dir
+    }
+
+    #[test]
+    fn discovery_answers_the_scoped_grant_before_the_bare_resident() {
+        let sys = temp_system_root("grant-first");
+        let ws = ws_root("grant-first");
+        let root = canonical_root(&ws).to_string_lossy().to_string();
+        write_record_file(&sys, live_pid(), 9001, &root, "", &[]);
+        write_record_file(&sys, live_pid(), 9002, &root, "cafe", &[root.clone()]);
+        let found = discover_for_workspace(Some(&sys), &ws).expect("a record answers");
+        assert_eq!(found.port, 9002, "the granted instance outranks the bare resident");
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn a_grant_scoped_to_another_tree_is_invisible_and_the_bare_answers() {
+        let sys = temp_system_root("scoped-away");
+        let ws = ws_root("scoped-away");
+        let other = ws_root("scoped-away-other");
+        let root = canonical_root(&ws).to_string_lossy().to_string();
+        write_record_file(&sys, live_pid(), 9011, &root, "beef",
+            &[canonical_root(&other).to_string_lossy().to_string()]);
+        write_record_file(&sys, live_pid(), 9012, &root, "", &[]);
+        let found = discover_for_workspace(Some(&sys), &ws).expect("the bare resident answers");
+        assert_eq!(found.port, 9012, "the refusing gate's instance is not offered to this workspace");
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn only_refusing_gates_means_nobody_to_talk_to() {
+        let sys = temp_system_root("refusing-only");
+        let ws = ws_root("refusing-only");
+        let other = ws_root("refusing-only-other");
+        write_record_file(&sys, live_pid(), 9021,
+            &canonical_root(&ws).to_string_lossy().to_string(), "beef",
+            &[canonical_root(&other).to_string_lossy().to_string()]);
+        assert!(discover_for_workspace(Some(&sys), &ws).is_none(),
+            "the caller spawns its own daemon instead of fronting a refusing gate");
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn a_record_of_another_project_root_never_answers_this_workspace() {
+        let sys = temp_system_root("other-root");
+        let ws = ws_root("other-root");
+        let elsewhere = ws_root("other-root-elsewhere");
+        write_record_file(&sys, live_pid(), 9031,
+            &canonical_root(&elsewhere).to_string_lossy().to_string(), "", &[]);
+        assert!(discover_for_workspace(Some(&sys), &ws).is_none(),
+            "cross-root isolation: another folder's daemon is not this folder's world");
+        let _ = fs::remove_dir_all(&sys);
+    }
 }

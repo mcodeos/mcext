@@ -70,21 +70,37 @@ impl Backend {
     /// default connection instead of erroring.
     pub fn route(&self, path: &std::path::Path) -> (Arc<WorkspaceState>, Arc<tokio::sync::RwLock<Option<MccServer>>>) {
         let routes = self.routes.read().unwrap();
-        let mut best: Option<&RootHandle> = None;
-        for r in routes.iter() {
-            if path.starts_with(&r.root)
-                && best.map(|b| r.root.components().count() > b.root.components().count())
-                    .unwrap_or(true)
-            {
-                best = Some(r);
-            }
-        }
-        match best {
-            Some(h) => (h.state.clone(), h.mcc_server.clone()),
-            None => (self.state.clone(), self.mcc_server.clone()),
+        let fallback = (self.state.clone(), self.mcc_server.clone());
+        route_pick(&routes, &fallback, path)
+    }
+}
+
+/// The routing decision, free of any `Backend` instance so the cross-root
+/// tests can run it against a bare handle table (b12442 batch B): the
+/// longest component-prefix wins, a file outside every folder takes the
+/// fallback pair unchanged.
+pub fn route_pick(
+    routes: &[RootHandle],
+    fallback: &(Arc<WorkspaceState>, Arc<tokio::sync::RwLock<Option<MccServer>>>),
+    path: &std::path::Path,
+) -> (Arc<WorkspaceState>, Arc<tokio::sync::RwLock<Option<MccServer>>>) {
+    let mut best: Option<&RootHandle> = None;
+    for r in routes.iter() {
+        if path.starts_with(&r.root)
+            && best
+                .map(|b| r.root.components().count() > b.root.components().count())
+                .unwrap_or(true)
+        {
+            best = Some(r);
         }
     }
+    match best {
+        Some(h) => (h.state.clone(), h.mcc_server.clone()),
+        None => (fallback.0.clone(), fallback.1.clone()),
+    }
+}
 
+impl Backend {
     /// Resolve the project context (entry, top, libs) for a command invoked from
     /// a file. Shared by `mcode.viz` and `mcode.buildProject`.
     ///
