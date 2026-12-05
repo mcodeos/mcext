@@ -33,6 +33,22 @@ pub struct Backend {
     pub config: Arc<DashMap<String, ServerConfig>>,
     /// MCC server subprocess manager (for RPC mode)
     pub mcc_server: Arc<tokio::sync::RwLock<Option<MccServer>>>,
+    /// Per-root handles (U862 leg 1, ARCH-283 §3 interactive row): one daemon
+    /// connection and one `WorkspaceState` per workspace folder. Empty in the
+    /// single-root degenerate shape, where `state`/`mcc_server` above carry
+    /// everything exactly as before — the router below picks the handle.
+    pub routes: std::sync::RwLock<Vec<RootHandle>>,
+}
+
+/// One workspace folder's world: its own daemon connection and its own
+/// state tables. Two folders share nothing — a document routed to one
+/// handle can never see the other's world (process-isolated behind the
+/// daemon seam; ARCH-283: the process hosts the world).
+pub struct RootHandle {
+    /// Canonical workspace folder path (the routing key).
+    pub root: PathBuf,
+    pub mcc_server: Arc<tokio::sync::RwLock<Option<MccServer>>>,
+    pub state: Arc<WorkspaceState>,
 }
 
 impl Backend {
@@ -43,6 +59,29 @@ impl Backend {
             config: Arc::new(DashMap::new()),
             // Create mcc_server with default config, will be started in initialize()
             mcc_server: Arc::new(tokio::sync::RwLock::new(Some(MccServer::new()))),
+            routes: std::sync::RwLock::new(Vec::new()),
+        }
+    }
+
+    /// The handle whose folder covers `path` by the longest prefix (component
+    /// boundary, the same law mcc's grant gate runs). Falls back to the
+    /// single-root legacy fields when no folder matches — the pre-multi-root
+    /// shape — so a file outside every folder still answers through the
+    /// default connection instead of erroring.
+    pub fn route(&self, path: &std::path::Path) -> (Arc<WorkspaceState>, Arc<tokio::sync::RwLock<Option<MccServer>>>) {
+        let routes = self.routes.read().unwrap();
+        let mut best: Option<&RootHandle> = None;
+        for r in routes.iter() {
+            if path.starts_with(&r.root)
+                && best.map(|b| r.root.components().count() > b.root.components().count())
+                    .unwrap_or(true)
+            {
+                best = Some(r);
+            }
+        }
+        match best {
+            Some(h) => (h.state.clone(), h.mcc_server.clone()),
+            None => (self.state.clone(), self.mcc_server.clone()),
         }
     }
 
@@ -217,7 +256,8 @@ impl Backend {
         };
         let content = rope.slice(..).to_string();
 
-        let server_guard = self.mcc_server.read().await;
+        let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
+        let server_guard = route_mcc.read().await;
         let Some(server) = server_guard.as_ref() else {
             return Ok(Some(serde_json::json!({
                 "ok": false,
@@ -346,7 +386,10 @@ impl Backend {
             }
         };
 
-        let server_guard = self.mcc_server.read().await;
+        // Route by the entry file's own location (U862 leg 1): the build
+        // belongs to the folder that holds the entry, not to the first root.
+        let (route_state, route_mcc) = self.route(Path::new(&entry));
+        let server_guard = route_mcc.read().await;
         let Some(server) = server_guard.as_ref() else {
             return Ok(Some(serde_json::json!({
                 "ok": false,
@@ -477,9 +520,11 @@ impl Backend {
         let ver = version.unwrap_or(-1);
         self.state.insert_document(uri.clone(), rope.clone(), ver);
 
-        // Fire immediately, bypass debounce
+        // Fire immediately, bypass debounce. The scheduled parse runs against
+        // the handle this document routes to (U862 leg 1) — not the legacy slot.
+        let (_rs, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
         let state = Arc::clone(&self.state);
-        let mcc_server = Arc::clone(&self.mcc_server);
+        let mcc_server = route_mcc;
         let client = self.client.clone();
         let uri_for_task = uri.clone();
         self.state.project.scheduler.fire_immediately(uri, move || {
@@ -520,8 +565,9 @@ impl Backend {
         self.state.insert_document(uri.clone(), rope, ver);
 
         // Schedule debounced reparse
+        let (_rs, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
         let state = Arc::clone(&self.state);
-        let mcc_server = Arc::clone(&self.mcc_server);
+        let mcc_server = route_mcc;
         let client = self.client.clone();
         let uri_for_task = uri.clone();
         self.state.project.scheduler.schedule(uri, move || {
@@ -1533,13 +1579,55 @@ impl LanguageServer for Backend {
 
         // Background task: start mcc subprocess, load project + dependencies,
         // fetch symbols, build index, signal init-done, retry pending diagnostics.
-        tokio::spawn(run_server_init(
-            self.mcc_server.clone(),
-            project_root.clone(),
-            cfg.system_root.clone(),
-            self.state.clone(),
-            self.client.clone(),
-        ));
+        // Multi-root (U862 leg 1): every workspace folder gets its own handle —
+        // one daemon, one world, per ARCH-283 §3. A single folder (or none)
+        // keeps the legacy fields: identical behavior to before, routes empty.
+        let folders: Vec<PathBuf> = params
+            .workspace_folders
+            .as_ref()
+            .map(|fs| {
+                fs.iter()
+                    .filter_map(|f| f.uri.to_file_path().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if folders.len() > 1 {
+            let mut handles = self.routes.write().unwrap();
+            handles.clear();
+            for f in &folders {
+                let h = RootHandle {
+                    root: f.clone(),
+                    mcc_server: Arc::new(tokio::sync::RwLock::new(Some(MccServer::new()))),
+                    state: Arc::new(WorkspaceState::with_worker()),
+                };
+                tokio::spawn(run_server_init(
+                    h.mcc_server.clone(),
+                    Some(f.clone()),
+                    cfg.system_root.clone(),
+                    h.state.clone(),
+                    self.client.clone(),
+                ));
+                handles.push(h);
+            }
+            // The legacy slot stays idle in the multi-root shape; the
+            // initializeOptions root, if set, still routes it for files
+            // outside every folder.
+            tokio::spawn(run_server_init(
+                self.mcc_server.clone(),
+                project_root.clone(),
+                cfg.system_root.clone(),
+                self.state.clone(),
+                self.client.clone(),
+            ));
+        } else {
+            tokio::spawn(run_server_init(
+                self.mcc_server.clone(),
+                project_root.clone(),
+                cfg.system_root.clone(),
+                self.state.clone(),
+                self.client.clone(),
+            ));
+        }
 
         // Parse any documents VS Code already reported as open.
         // (initialized fires before didOpen, so this list is usually empty.)
@@ -1624,7 +1712,8 @@ impl LanguageServer for Backend {
         // Explicitly load the opened file (file + its use closure) so loading is
         // triggered at open time and anchored at the workspace root, instead of
         // relying on auto_load scanning sibling files (non-project mode).
-        let server_guard = self.mcc_server.read().await;
+        let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
+        let server_guard = route_mcc.read().await;
         if let Some(server) = server_guard.as_ref() {
             if server.is_connected() {
                 if let Some(client) = server.client() {
@@ -1718,7 +1807,8 @@ impl LanguageServer for Backend {
         // Layered completion via mcc RPC first (§8.1): authoritative P1-P5 +
         // Member layers, 300 ms budget, falls back to the local P1-P4 path
         // when the server is busy or unavailable (§8.4).
-        let server_guard = self.mcc_server.read().await;
+        let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&params.text_document_position.text_document.uri)));
+        let server_guard = route_mcc.read().await;
         if let Some(server) = server_guard.as_ref() {
             if let Some(rpc) = server.client() {
                 if let Some(resp) = crate::features::comp::resolve_with_rpc(
@@ -1851,7 +1941,8 @@ impl LanguageServer for Backend {
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             if let Some(rope) = self.state.document_rope(&uri) {
-                let server_guard = self.mcc_server.read().await;
+                let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
+                let server_guard = route_mcc.read().await;
                 if let Some(server) = server_guard.as_ref() {
                     if server.is_connected() {
                         let text: String = rope.to_string();
@@ -1903,7 +1994,8 @@ impl LanguageServer for Backend {
             .done
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            let server_guard = self.mcc_server.read().await;
+            let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
+            let server_guard = route_mcc.read().await;
             if let Some(server) = server_guard.as_ref() {
                 if server.is_connected() {
                     let lock = tokio::time::timeout(
@@ -1992,7 +2084,8 @@ impl LanguageServer for Backend {
             .done
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            let server_guard = self.mcc_server.read().await;
+            let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
+            let server_guard = route_mcc.read().await;
             if let Some(server) = server_guard.as_ref() {
                 if server.is_connected() {
                     let lock = tokio::time::timeout(
@@ -2190,53 +2283,69 @@ impl LanguageServer for Backend {
 
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
         debug!("did_change_workspace_folders: {:?}", params.event);
-        // Project root changed -> re-index and load dependencies
-        if let Some(root) = params
-            .event
-            .added
-            .first()
-            .and_then(|f| f.uri.to_file_path().ok())
-        {
-            let _ = self
-                .state
-                .project
-                .index
-                .send(IndexCommand::ParseAll(root.clone()));
-
-            // Auto-load project dependencies from the project manifest
-            let mcc_server = self.mcc_server.clone();
-            let state_clone = Arc::clone(&self.state);
-            let root_clone = root.clone();
+        // U862 leg 1 (ARCH-283 §3): each folder owns a handle — added folders
+        // get their own daemon + world (spawned exactly as initialize does),
+        // removed folders get their handle dropped (the daemon dies with the
+        // Arc). No whole-workspace re-index, no single-root switching: the
+        // legacy slot keeps serving the fallback shape it was spawned for.
+        let cfg = self
+            .config
+            .get("current")
+            .map(|c| c.system_root.clone())
+            .flatten();
+        let mut handles = self.routes.write().unwrap();
+        for added in &params.event.added {
+            let Some(root) = added.uri.to_file_path().ok() else {
+                continue;
+            };
+            if handles.iter().any(|h| h.root == root) {
+                continue;
+            }
+            let h = RootHandle {
+                root: root.clone(),
+                mcc_server: Arc::new(tokio::sync::RwLock::new(Some(MccServer::new()))),
+                state: Arc::new(WorkspaceState::with_worker()),
+            };
+            let sys = cfg.clone();
+            tokio::spawn(run_server_init(
+                h.mcc_server.clone(),
+                Some(root.clone()),
+                sys,
+                h.state.clone(),
+                self.client.clone(),
+            ));
+            // Auto-load the folder's project dependencies once its daemon is
+            // connected (the same warm-up the single-root shape ran inline).
+            let mcc = h.mcc_server.clone();
+            let st = h.state.clone();
+            let rc = root.clone();
             tokio::spawn(async move {
-                // Wait for mcc server to be ready
-                let max_wait = 50; // 5 seconds max
-                for _ in 0..max_wait {
+                for _ in 0..50 {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    let server_guard = mcc_server.read().await;
-                    if let Some(server) = server_guard.as_ref() {
+                    let g = mcc.read().await;
+                    if let Some(server) = g.as_ref() {
                         if server.is_connected() {
                             if let Some(client) = server.client() {
-                                if let Some(config) = ProjectConfig::load_from(&root_clone) {
-                                    debug!(
-                                        "Auto-loading {} dependencies...",
-                                        config.dependency_names().len()
-                                    );
+                                if let Some(config) = ProjectConfig::load_from(&rc) {
                                     for lib_name in config.dependency_names() {
                                         let _ = client.lib_load(lib_name).await;
                                     }
-                                    let entry = config.entry_path(&root_clone);
+                                    let entry = config.entry_path(&rc);
                                     let _ = client.load_project(&entry).await;
                                 }
+                                break;
                             }
-                            break;
                         }
                     }
                 }
-                // ★ Signal libs_loaded so any blocked parse_and_publish tasks
-                //   (waiting for libraries) can proceed. Without this, every
-                //   didOpen event will time out after 15s and produce a warning.
-                state_clone.init.signal_libs_loaded();
+                st.init.signal_libs_loaded();
             });
+            handles.push(h);
+        }
+        for removed in &params.event.removed {
+            if let Some(root) = removed.uri.to_file_path().ok() {
+                handles.retain(|h| h.root != root);
+            }
         }
     }
 
@@ -2288,7 +2397,9 @@ impl LanguageServer for Backend {
             }
         };
 
-        let server_guard = self.mcc_server.read().await;
+        // Route by the entry file's own location (U862 leg 1).
+        let (_rs, route_mcc) = self.route(Path::new(&entry));
+        let server_guard = route_mcc.read().await;
         let Some(server) = server_guard.as_ref() else {
             return Ok(Some(serde_json::json!({
                 "ok": false,
@@ -2397,6 +2508,7 @@ impl LanguageServer for Backend {
         let span = tracing::debug_span!("hover");
         let _guard = span.enter();
         let (hover, subject) = crate::features::hover::resolve_with_subject(&self.state, &params);
+        let uri = params.text_document_position_params.text_document.uri.clone();
         let Some(hover) = hover else {
             return Ok(None);
         };
@@ -2406,7 +2518,8 @@ impl LanguageServer for Backend {
         if !self.state.init.done.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(Some(hover));
         }
-        let server_guard = self.mcc_server.read().await;
+        let (route_state, route_mcc) = self.route(Path::new(&uri_fs_path(&uri)));
+        let server_guard = route_mcc.read().await;
         let Some(server) = server_guard.as_ref() else {
             return Ok(Some(hover));
         };
