@@ -51,8 +51,10 @@
       "runtimeExecutable": "${execPath}",
       "args": [
         "--extensionDevelopmentPath=${workspaceFolder}",
-        // "${workspaceFolder}/../mcs/hbl"
-        "${workspaceFolder}/../project/moto"
+        "${workspaceFolder}/../mcs/01.hbl"
+        // "${workspaceFolder}/../project/m1.moto"
+        // "${workspaceFolder}/../project/aeonlabs-esp32s3"
+        // "${workspaceFolder}/../project/at32f421_esc"
         // "${workspaceFolder}/../mc-examples"
 
       ],
